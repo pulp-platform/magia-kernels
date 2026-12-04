@@ -8,8 +8,8 @@
 /*
  * Sums accumulate in fp32: fp16 inputs are loaded at e16/m4 and widened into e32/m8 accumulators
  * with vfwadd, and the result is narrowed back to fp16 only once, at the end.
- * Register use: v0 (m8) accumulator, v8 (m4) loads, v16 (m8) misaligned-row accumulator,
- * v24 (m8) temporary.
+ * Register use: v0 (m8) accumulator, v8 and v12 (m4) loads, v16 (m8) misaligned-row accumulator,
+ * v24 and v28 (m4) misaligned-row loads, then v24 (m8) temporary.
  */
 
 /* Unit-stride vector accesses must be 4-byte aligned. */
@@ -120,19 +120,33 @@ static __attribute__((noinline)) void reduce_sum_noninnermost(const _Float16 *sr
         if (r_al < reduce_dim) {
             asm volatile("vle16.v v8, (%0)" ::"r"(p_0 + r_al * inner_dim));
             asm volatile("vfwadd.vf v0, v8, %0" ::"f"(zero));
-            for (size_t r = r_al + step; r < reduce_dim; r += step) {
-                asm volatile("vle16.v v8, (%0)" ::"r"(p_0 + r * inner_dim));
+            /* Unroll on v12 / v8, two rows per iteration; break on an odd leftover */
+            for (size_t r = r_al + step; r < reduce_dim; r += 2 * step) {
+                asm volatile("vle16.v v12, (%0)" ::"r"(p_0 + r * inner_dim));
+                asm volatile("vfwadd.wv v0, v0, v12");
+                if (r + step >= reduce_dim)
+                    break;
+                asm volatile("vle16.v v8, (%0)" ::"r"(p_0 + (r + step) * inner_dim));
                 asm volatile("vfwadd.wv v0, v0, v8");
             }
         }
 
         if (r_mis < reduce_dim) {
             asm volatile("vsetvli zero, %0, e16, m4, ta, ma" ::"r"(vl + 1));
-            asm volatile("vle16.v v8, (%0)" ::"r"(p_0 + r_mis * inner_dim - 1));
-            asm volatile("vfwadd.vf v16, v8, %0" ::"f"(zero));
-            for (size_t r = r_mis + step; r < reduce_dim; r += step) {
-                asm volatile("vle16.v v8, (%0)" ::"r"(p_0 + r * inner_dim - 1));
-                asm volatile("vfwadd.wv v16, v16, v8");
+            /*
+             * v24 / v28, not v8 / v12: the last vfwadd of the aligned rows above may still be
+             * reading those.
+             */
+            asm volatile("vle16.v v24, (%0)" ::"r"(p_0 + r_mis * inner_dim - 1));
+            asm volatile("vfwadd.vf v16, v24, %0" ::"f"(zero));
+            /* Unroll on v28 / v24, two rows per iteration; break on an odd leftover */
+            for (size_t r = r_mis + step; r < reduce_dim; r += 2 * step) {
+                asm volatile("vle16.v v28, (%0)" ::"r"(p_0 + r * inner_dim - 1));
+                asm volatile("vfwadd.wv v16, v16, v28");
+                if (r + step >= reduce_dim)
+                    break;
+                asm volatile("vle16.v v24, (%0)" ::"r"(p_0 + (r + step) * inner_dim - 1));
+                asm volatile("vfwadd.wv v16, v16, v24");
             }
 
             asm volatile("vsetvli zero, %0, e32, m8, ta, ma" ::"r"(vl));
@@ -194,12 +208,22 @@ static inline void reduce_sum_innermost(const _Float16 *src, _Float16 *dst, cons
         src += vl_first;
         avl -= vl_first;
 
-        /* tu: a short last chunk keeps the upper lanes of v0. */
-        for (; avl > 0; avl -= vl) {
+        /*
+         * Unroll v12 / v8, two chunks per iteration; break on an odd leftover.
+         */
+        while (avl > 0) {
+            asm volatile("vsetvli %0, %1, e16, m4, tu, ma" : "=r"(vl) : "r"(avl));
+            asm volatile("vle16.v v12, (%0)" ::"r"(src));
+            asm volatile("vfwadd.wv v0, v0, v12");
+            src += vl;
+            avl -= vl;
+            if (avl == 0)
+                break;
             asm volatile("vsetvli %0, %1, e16, m4, tu, ma" : "=r"(vl) : "r"(avl));
             asm volatile("vle16.v v8, (%0)" ::"r"(src));
             asm volatile("vfwadd.wv v0, v0, v8");
             src += vl;
+            avl -= vl;
         }
 
         asm volatile("vsetvli zero, %0, e32, m8, ta, ma" ::"r"(vl_first));
@@ -246,8 +270,13 @@ static inline void reduce_sum_innermost_strided(const _Float16 *src,
 
         asm volatile("vlse16.v v8, (%0), %1" SPATZ_VLD_FENCE ::"r"(src), "r"(row_stride));
         asm volatile("vfwadd.vf v0, v8, %0" ::"f"(zero));
-        for (size_t c = 1; c < reduce_dim; c++) {
-            asm volatile("vlse16.v v8, (%0), %1" SPATZ_VLD_FENCE ::"r"(src + c), "r"(row_stride));
+        /* Unroll on v12 / v8, two columns per iteration; break on an odd leftover */
+        for (size_t c = 1; c < reduce_dim; c += 2) {
+            asm volatile("vlse16.v v12, (%0), %1" SPATZ_VLD_FENCE ::"r"(src + c), "r"(row_stride));
+            asm volatile("vfwadd.wv v0, v0, v12");
+            if (c + 1 >= reduce_dim)
+                break;
+            asm volatile("vlse16.v v8, (%0), %1" SPATZ_VLD_FENCE ::"r"(src + c + 1), "r"(row_stride));
             asm volatile("vfwadd.wv v0, v0, v8");
         }
 
