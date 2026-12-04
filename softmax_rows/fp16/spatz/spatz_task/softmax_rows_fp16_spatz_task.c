@@ -10,6 +10,25 @@
 #define MISALIGNED(p) (((uintptr_t)(p)) & 0x2)
 
 /*
+ * One chunk of the exp-and-sum loop on register group `v` (e16, m4): exp(s * (x - max)) in place,
+ * stored back, then widened into the fp32 partial sums v16. Advances p and avl by vl.
+ */
+#define SOFTMAX_EXP_SUM_CHUNK(v)                                                       \
+    do {                                                                               \
+        asm volatile("vsetvli %0, %1, e16, m4, tu, ma" : "=r"(vl) : "r"(avl));         \
+        asm volatile("vle16.v " v ", (%0)" ::"r"(p));                                  \
+        asm volatile("vfsub.vf " v ", " v ", %0" ::"f"(m));                            \
+        asm volatile(SPATZ_FPU_FENCE "vfmax.vf " v ", " v ", %0" ::"f"(min));          \
+        asm volatile("vfmul.vf " v ", " v ", %0" ::"f"(coef));                         \
+        asm volatile("vfadd.vf " v ", " v ", %0" ::"f"(bias));                         \
+        asm volatile(SPATZ_FPU_FENCE "vfcvt.rtz.xu.f.v " v ", " v);                    \
+        asm volatile("vse16.v " v ", (%0)" SPATZ_VST_FENCE ::"r"(p) : "memory");        \
+        asm volatile("vfwadd.wv v16, v16, " v);                                        \
+        p += vl;                                                                       \
+        avl -= vl;                                                                     \
+    } while (0)
+
+/*
  * Row-wise softmax in place: X[r, :] = exp(s * (X[r, :] - max)) / sum, with
  * - the fast exp, the scale s folded into its clamp and coefficient (exact for s a power of 2);
  * - the sum accumulated in fp32, one partial per lane, then one (unordered) reduction;
@@ -53,16 +72,16 @@ int softmax_rows_fp16_spatz_task(void)
         /* exp(s * (x - max)) in place, and its sum in fp32 */
         asm volatile("vsetvli %0, %1, e32, m8, ta, ma" : "=r"(vl0) : "r"(cols));
         asm volatile("vfmv.v.f v16, %0" ::"f"(0.0f));
-        for (p = X, avl = cols; avl > 0; avl -= vl, p += vl) {
-            asm volatile("vsetvli %0, %1, e16, m4, tu, ma" : "=r"(vl) : "r"(avl));
-            asm volatile("vle16.v v0, (%0)" ::"r"(p));
-            asm volatile("vfsub.vf v0, v0, %0" ::"f"(m));
-            asm volatile(SPATZ_FPU_FENCE "vfmax.vf v0, v0, %0" ::"f"(min));
-            asm volatile("vfmul.vf v0, v0, %0" ::"f"(coef));
-            asm volatile("vfadd.vf v0, v0, %0" ::"f"(bias));
-            asm volatile(SPATZ_FPU_FENCE "vfcvt.rtz.xu.f.v v0, v0");
-            asm volatile("vse16.v v0, (%0)" SPATZ_VST_FENCE ::"r"(p) : "memory");
-            asm volatile("vfwadd.wv v16, v16, v0");
+        /*
+         * Switch between v0 / v4, two chunks per iteration; break on an odd leftover.
+         */
+        p   = X;
+        avl = cols;
+        while (avl > 0) {
+            SOFTMAX_EXP_SUM_CHUNK("v0");
+            if (avl == 0)
+                break;
+            SOFTMAX_EXP_SUM_CHUNK("v4");
         }
         asm volatile("vsetvli zero, %0, e32, m8, ta, ma" ::"r"(vl0));
         asm volatile("vfmv.s.f v24, %0" ::"f"(0.0f));

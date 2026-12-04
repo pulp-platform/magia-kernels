@@ -389,7 +389,8 @@ static void gemm_accfp32(const _Float16 *A,
     size_t vl;
 
     /* Each output row is a dot product over dim_K accumulated in fp32: v8 (e32) is built with a
-       widening multiply on the first term and widening MACs on the rest, then narrowed to fp16. */
+       widening multiply on the first term and widening MACs on the rest, then narrowed to fp16.
+       The B rows are loaded alternately into v0 and v4 and the bias C into v20. */
     for (int n = 0; n < dim_N; n += vl) {
         avl = dim_N - n;
         asm volatile("vsetvli %0, %1, e16, m4, ta, ma" : "=r"(vl) : "r"(avl));
@@ -403,10 +404,16 @@ static void gemm_accfp32(const _Float16 *A,
                 asm volatile("vle16.v v0, (%0)" ::"r"(B_row));
                 asm volatile("vfwmul.vf v8, v0, %0" ::"f"(*(A + m * dim_K)));
 
-                for (int k = 1; k < (int)dim_K; k++) {
+                /* Unrolling on v4 / v0, break on an odd leftover */
+                for (int k = 1; k < (int)dim_K; k += 2) {
                     B_row = B + (k * dim_N + n);
+                    asm volatile("vle16.v v4, (%0)" ::"r"(B_row));
+                    asm volatile("vfwmacc.vf v8, %0, v4" ::"f"(*(A + m * dim_K + k)));
+                    if (k + 1 >= (int)dim_K)
+                        break;
+                    B_row = B + ((k + 1) * dim_N + n);
                     asm volatile("vle16.v v0, (%0)" ::"r"(B_row));
-                    asm volatile("vfwmacc.vf v8, %0, v0" ::"f"(*(A + m * dim_K + k)));
+                    asm volatile("vfwmacc.vf v8, %0, v0" ::"f"(*(A + m * dim_K + k + 1)));
                 }
 
                 asm volatile("vfncvt.f.f.w v16, v8");
@@ -416,8 +423,9 @@ static void gemm_accfp32(const _Float16 *A,
             }
 
             if (beta != 0.0f) {
-                asm volatile("vle16.v v0, (%0)" ::"r"(C_row));
-                asm volatile("vfmacc.vf v16, %0, v0" ::"f"(beta));
+                /* v20, not v0/v4: the last vfwmacc may still be reading those */
+                asm volatile("vle16.v v20, (%0)" ::"r"(C_row));
+                asm volatile("vfmacc.vf v16, %0, v20" ::"f"(beta));
             }
 
             asm volatile("vse16.v v16, (%0)" SPATZ_VST_FENCE ::"r"(Y_row));
@@ -462,10 +470,16 @@ static void gemm_grouped_accfp32(const _Float16 *A,
                 asm volatile("vle16.v v0, (%0)" ::"r"(B_row));
                 asm volatile("vfwmul.vf v8, v0, %0" ::"f"(A_row[0]));
 
-                for (int k = 1; k < (int)dim_Kg; k++) {
+                /* Unrolling on v4 / v0, two terms per iteration; break on an odd leftover */
+                for (int k = 1; k < (int)dim_Kg; k += 2) {
                     B_row = B_grp + (k * dim_N + n);
+                    asm volatile("vle16.v v4, (%0)" ::"r"(B_row));
+                    asm volatile("vfwmacc.vf v8, %0, v4" ::"f"(A_row[k]));
+                    if (k + 1 >= (int)dim_Kg)
+                        break;
+                    B_row = B_grp + ((k + 1) * dim_N + n);
                     asm volatile("vle16.v v0, (%0)" ::"r"(B_row));
-                    asm volatile("vfwmacc.vf v8, %0, v0" ::"f"(A_row[k]));
+                    asm volatile("vfwmacc.vf v8, %0, v0" ::"f"(A_row[k + 1]));
                 }
 
                 asm volatile("vfncvt.f.f.w v16, v8");
@@ -475,8 +489,9 @@ static void gemm_grouped_accfp32(const _Float16 *A,
             }
 
             if (beta != 0.0f) {
-                asm volatile("vle16.v v0, (%0)" ::"r"(C_row));
-                asm volatile("vfmacc.vf v16, %0, v0" ::"f"(beta));
+                /* v20, not v0/v4: the last vfwmacc may still be reading those */
+                asm volatile("vle16.v v20, (%0)" ::"r"(C_row));
+                asm volatile("vfmacc.vf v16, %0, v20" ::"f"(beta));
             }
 
             asm volatile("vse16.v v16, (%0)" SPATZ_VST_FENCE ::"r"(Y_row));

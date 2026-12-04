@@ -153,7 +153,11 @@ static inline void expminus_rows_1strip(const _Float16 *X,
     }
 }
 
-/* S[r] = sum_c Y[r, c], one lane per row, fp32 accumulation. */
+/*
+ * S[r] = sum_c Y[r, c], one lane per row, fp32 accumulation.
+ *
+ * The column loads alternate between v8 and v12 (Unrolled).
+ */
 static inline void rowsum(const _Float16 *Y, _Float16 *S, size_t rows, size_t cols)
 {
     register _Float16 zero asm("fs0") = 0.0f;
@@ -165,8 +169,13 @@ static inline void rowsum(const _Float16 *Y, _Float16 *S, size_t rows, size_t co
 
         asm volatile("vlse16.v v8, (%0), %1" SPATZ_VLD_FENCE ::"r"(Y + r * cols), "r"(row_stride));
         asm volatile("vfwadd.vf v0, v8, %0" ::"f"(zero));
-        for (size_t c = 1; c < cols; c++) {
-            asm volatile("vlse16.v v8, (%0), %1" SPATZ_VLD_FENCE ::"r"(Y + r * cols + c), "r"(row_stride));
+        /* ping-pong v12 / v8, two columns per iteration; break on an odd leftover */
+        for (size_t c = 1; c < cols; c += 2) {
+            asm volatile("vlse16.v v12, (%0), %1" SPATZ_VLD_FENCE ::"r"(Y + r * cols + c), "r"(row_stride));
+            asm volatile("vfwadd.wv v0, v0, v12");
+            if (c + 1 >= cols)
+                break;
+            asm volatile("vlse16.v v8, (%0), %1" SPATZ_VLD_FENCE ::"r"(Y + r * cols + c + 1), "r"(row_stride));
             asm volatile("vfwadd.wv v0, v0, v8");
         }
 
