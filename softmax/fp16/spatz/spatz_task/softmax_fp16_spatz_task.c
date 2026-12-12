@@ -93,7 +93,10 @@ compute_exponential_sum_fastexp(const _Float16 *src, _Float16 *dst, size_t len, 
     }
 
     asm volatile("vsetvli %0, %1, e16, m8, ta, ma" : "=r"(vl) : "r"(original_avl));
-    asm volatile("vfredusum.vs v8, v0, v8");
+    /* Ordered, not vfredusum: RVV leaves the unordered fold's association up to the
+     * implementation, which makes the result unreproducible and so ungoldenable. Networks that
+     * chain softmaxes (MobileViT's linear attention) need it exact. */
+    asm volatile("vfredosum.vs v8, v0, v8");
     asm volatile("vfmv.f.s %0, v8" : "=f"(sum));
 
     return sum;
@@ -197,6 +200,12 @@ int softmax_fp16_spatz_task(void)
     inner_dim    = params->inner_dim;
     outer_len    = params->outer_len;
     block        = reduce_dim * inner_dim;
+
+    /* Nothing to normalize. Returning here also keeps the compiler from laying out an empty-row
+     * path on which the vfmv.f.s of find_max is directly followed by the ordered-sum reduction,
+     * which spatz_fpu_hazards.py flags (the VFU can drop the scalar response). */
+    if (reduce_dim == 0)
+        return 0;
 
     for (size_t o = 0; o < outer_len; o++) {
         _Float16 *current_shard_input;

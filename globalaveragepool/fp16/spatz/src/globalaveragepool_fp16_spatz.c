@@ -6,16 +6,16 @@
 #include <errno.h>
 
 #include "eventunit.h"
-#include "idma.h"
 #include "tile.h"
 
+#include "kernels_dma_utils.h"
 #include "kernels_profiling_utils.h"
 
 #include "globalaveragepool_fp16_spatz.h"
 #include "globalaveragepool_fp16_spatz_params.h"
 #include "globalaveragepool_fp16_spatz_task_bin.h"
 
-#define HID         get_hartid()
+#define HID get_hartid()
 #define KERNEL_NAME "globalaveragepool_fp16_spatz"
 
 static int alloc_l1(void **params, uint32_t input_shape[4])
@@ -39,8 +39,8 @@ static int alloc_l1(void **params, uint32_t input_shape[4])
     left  = channel_num % NUM_HARTS;
 
     start = HID * shard + (HID < left ? HID : left);
-    end   = start + shard + (HID < left ? 1 : 0);
-    len   = end - start;
+    end = start + shard + (HID < left ? 1 : 0);
+    len = end - start;
 
     l1_alloc_init();
 
@@ -62,33 +62,23 @@ static int alloc_l1(void **params, uint32_t input_shape[4])
     gap_params->start   = start;
     gap_params->len     = len;
 
-    *params = (void *)gap_params;
+    *params = (void *) gap_params;
 
     return 0;
 }
 
+/* The shard is a run of whole (batch, channel) planes, so it is contiguous in X and
+ * lands contiguously in L1: one transfer. shard_Y is not pre-cleared, the task writes
+ * one average per plane it owns. */
 static int init_input_params(void *params, const float16 *X)
 {
     volatile globalaveragepool_fp16_spatz_params_t *gap_params;
-    uint32_t start;
-    uint32_t len;
-    uint32_t hw_len;
 
-    gap_params = (volatile globalaveragepool_fp16_spatz_params_t *)params;
-    start      = gap_params->start;
-    len        = gap_params->len;
-    hw_len     = gap_params->hw_len;
+    gap_params = (volatile globalaveragepool_fp16_spatz_params_t *) params;
 
-    if (len == 0)
-        return 0;
-
-    /* This tile's channels [start, start+len) are contiguous in L2. The Spatz task writes
-       every output (one average per channel), so shard_Y is not zeroed here. */
-    idma_memcpy_1d(0,
-                   (uint32_t)(X + start * hw_len),
-                   (uint32_t)gap_params->shard_X,
-                   len * hw_len * sizeof(float16));
-    eu_idma_wait_a2o(WFE);
+    kdma_in((uintptr_t) (X + (uintptr_t) gap_params->start * gap_params->hw_len),
+            gap_params->shard_X,
+            gap_params->len * gap_params->hw_len * sizeof(float16));
 
     return 0;
 }
@@ -101,10 +91,7 @@ static int offload_spatz_task(void *params)
 
     ret = eu_spatz_wait(WFE);
     if (ret == 0) {
-        printf("[CV32 (%d)] [%s] Wait on Spatz task completion failed with error: %d\n",
-               HID,
-               KERNEL_NAME,
-               ret);
+        printf("[CV32 (%d)] [%s] Wait on Spatz task completion failed with error: %d\n", HID, KERNEL_NAME, ret);
         goto exit;
     }
 
@@ -112,6 +99,19 @@ static int offload_spatz_task(void *params)
 
 exit:
     return ret;
+}
+
+static int store_result(void *params, float16 *Y)
+{
+    volatile globalaveragepool_fp16_spatz_params_t *gap_params;
+
+    gap_params = (volatile globalaveragepool_fp16_spatz_params_t *) params;
+
+    kdma_out((uintptr_t) (Y + gap_params->start),
+             gap_params->shard_Y,
+             gap_params->len * sizeof(float16));
+
+    return 0;
 }
 
 /*
@@ -138,30 +138,11 @@ void MAGIA_globalaveragepool_fp16_spatz_l1(const float16 *X, float16 *Y, uint32_
     }
 }
 
-static int store_result(void *params, float16 *Y)
-{
-    volatile globalaveragepool_fp16_spatz_params_t *gap_params;
-    uint32_t start;
-    uint32_t len;
-
-    gap_params = (volatile globalaveragepool_fp16_spatz_params_t *)params;
-    start      = gap_params->start;
-    len        = gap_params->len;
-
-    if (len == 0)
-        return 0;
-
-    /* This tile's outputs [start, start+len) are contiguous in L2. */
-    idma_memcpy_1d(1, (uint32_t)(Y + start), (uint32_t)gap_params->shard_Y, len * sizeof(float16));
-    eu_idma_wait_o2a(WFE);
-
-    return 0;
-}
-
 void MAGIA_globalaveragepool_fp16_spatz(const float16 *X, float16 *Y, uint32_t input_shape[4])
 {
     int ret;
     volatile globalaveragepool_fp16_spatz_params_t *params;
+
 
     PROF_PHASE(prof_cyc_alloc, ret, alloc_l1((void **)&params, input_shape));
     if (ret != 0) {
@@ -171,19 +152,13 @@ void MAGIA_globalaveragepool_fp16_spatz(const float16 *X, float16 *Y, uint32_t i
 
     PROF_PHASE(prof_cyc_data_in, ret, init_input_params((void *)params, X));
     if (ret != 0) {
-        printf("[CV32 (%d)] [%s] Params initialization failed with error: %d\n",
-               HID,
-               KERNEL_NAME,
-               ret);
+        printf("[CV32 (%d)] [%s] Params initialization failed with error: %d\n", HID, KERNEL_NAME, ret);
         return;
     }
 
     PROF_PHASE(prof_cyc_compute, ret, offload_spatz_task((void *)params));
     if (ret != 0) {
-        printf("[CV32 (%d)] [%s] Spatz task offloading failed with error: %d\n",
-               HID,
-               KERNEL_NAME,
-               ret);
+        printf("[CV32 (%d)] [%s] Spatz task offloading failed with error: %d\n", HID, KERNEL_NAME, ret);
         return;
     }
 
