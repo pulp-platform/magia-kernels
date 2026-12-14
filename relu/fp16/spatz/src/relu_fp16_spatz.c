@@ -6,16 +6,16 @@
 #include <errno.h>
 
 #include "eventunit.h"
-#include "idma.h"
 #include "tile.h"
 
+#include "kernels_dma_utils.h"
 #include "kernels_profiling_utils.h"
 
 #include "relu_fp16_spatz.h"
 #include "relu_fp16_spatz_params.h"
 #include "relu_fp16_spatz_task_bin.h"
 
-#define HID         get_hartid()
+#define HID get_hartid()
 #define KERNEL_NAME "relu_fp16_spatz"
 
 static int alloc_l1(void **params, uint32_t size)
@@ -56,28 +56,22 @@ static int alloc_l1(void **params, uint32_t size)
     relu_params->len     = len;
     relu_params->end     = end;
 
-    *params = (void *)relu_params;
+    *params = (void *) relu_params;
 
     return 0;
 }
 
+/* This tile's shard is a contiguous range of X, so one transfer brings it in. shard_Y
+ * is not pre-cleared: the task writes every element of it. */
 static int init_input_params(void *params, const float16 *X)
 {
     volatile relu_fp16_spatz_params_t *relu_params;
-    uint32_t start;
-    uint32_t len;
 
-    relu_params = (volatile relu_fp16_spatz_params_t *)params;
-    start       = relu_params->start;
-    len         = relu_params->len;
+    relu_params = (volatile relu_fp16_spatz_params_t *) params;
 
-    if (len == 0)
-        return 0;
-
-    /* This tile's slice [start, start+len) is contiguous in L2. The Spatz task writes every
-       output (Y = relu(X)), so shard_Y is not zeroed here. */
-    idma_memcpy_1d(0, (uint32_t)(X + start), (uint32_t)relu_params->shard_X, len * sizeof(float16));
-    eu_idma_wait_a2o(WFE);
+    kdma_in((uintptr_t) (X + relu_params->start),
+            relu_params->shard_X,
+            relu_params->len * sizeof(float16));
 
     return 0;
 }
@@ -90,10 +84,7 @@ static int offload_spatz_task(void *params)
 
     ret = eu_spatz_wait(WFE);
     if (ret == 0) {
-        printf("[CV32 (%d)] [%s] Wait on Spatz task completion failed with error: %d\n",
-               HID,
-               KERNEL_NAME,
-               ret);
+        printf("[CV32 (%d)] [%s] Wait on Spatz task completion failed with error: %d\n", HID, KERNEL_NAME, ret);
         goto exit;
     }
 
@@ -101,6 +92,19 @@ static int offload_spatz_task(void *params)
 
 exit:
     return ret;
+}
+
+static int store_result(void *params, float16 *dst)
+{
+    volatile relu_fp16_spatz_params_t *relu_params;
+
+    relu_params = (volatile relu_fp16_spatz_params_t *) params;
+
+    kdma_out((uintptr_t) (dst + relu_params->start),
+             relu_params->shard_Y,
+             relu_params->len * sizeof(float16));
+
+    return 0;
 }
 
 /*
@@ -127,31 +131,11 @@ void MAGIA_relu_fp16_spatz_l1(const float16 *X, float16 *Y, uint32_t size)
     }
 }
 
-static int store_result(void *params, float16 *dst)
-{
-    volatile relu_fp16_spatz_params_t *relu_params;
-    uint32_t start;
-    uint32_t len;
-
-    relu_params = (volatile relu_fp16_spatz_params_t *)params;
-    start       = relu_params->start;
-    len         = relu_params->len;
-
-    if (len == 0)
-        return 0;
-
-    /* This tile's output slice [start, start+len) is contiguous in L2. */
-    idma_memcpy_1d(
-        1, (uint32_t)(dst + start), (uint32_t)relu_params->shard_Y, len * sizeof(float16));
-    eu_idma_wait_o2a(WFE);
-
-    return 0;
-}
-
 void MAGIA_relu_fp16_spatz(const float16 *X, float16 *Y, uint32_t size)
 {
     int ret;
     volatile relu_fp16_spatz_params_t *params;
+
 
     PROF_PHASE(prof_cyc_alloc, ret, alloc_l1((void **)&params, size));
     if (ret != 0) {
@@ -161,19 +145,13 @@ void MAGIA_relu_fp16_spatz(const float16 *X, float16 *Y, uint32_t size)
 
     PROF_PHASE(prof_cyc_data_in, ret, init_input_params((void *)params, X));
     if (ret != 0) {
-        printf("[CV32 (%d)] [%s] Params initialization failed with error: %d\n",
-               HID,
-               KERNEL_NAME,
-               ret);
+        printf("[CV32 (%d)] [%s] Params initialization failed with error: %d\n", HID, KERNEL_NAME, ret);
         return;
     }
 
     PROF_PHASE(prof_cyc_compute, ret, offload_spatz_task((void *)params));
     if (ret != 0) {
-        printf("[CV32 (%d)] [%s] Spatz task offloading failed with error: %d\n",
-               HID,
-               KERNEL_NAME,
-               ret);
+        printf("[CV32 (%d)] [%s] Spatz task offloading failed with error: %d\n", HID, KERNEL_NAME, ret);
         return;
     }
 

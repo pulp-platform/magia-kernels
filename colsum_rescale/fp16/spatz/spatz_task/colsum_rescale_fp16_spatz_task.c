@@ -41,8 +41,15 @@ int colsum_rescale_fp16_spatz_task(void)
 
         asm volatile("vle16.v v8, (%0)" ::"r"(S + c));
         asm volatile("vfwadd.vf v0, v8, %0" ::"f"(zero));
-        for (size_t r = 1; r < rows; r++) {
-            asm volatile("vle16.v v8, (%0)" ::"r"(G + r * cols + c));
+        /*
+         * Two rows-unrolling per iteration, storing on v8 and v12
+         */
+        for (size_t r = 1; r < rows; r += 2) {
+            asm volatile("vle16.v v12, (%0)" ::"r"(G + r * cols + c));
+            asm volatile("vfwadd.wv v0, v0, v12");
+            if (r + 1 >= rows)
+                break;
+            asm volatile("vle16.v v8, (%0)" ::"r"(G + (r + 1) * cols + c));
             asm volatile("vfwadd.wv v0, v0, v8");
         }
         asm volatile(SPATZ_FPU_FENCE "vfncvt.f.f.w v8, v0");

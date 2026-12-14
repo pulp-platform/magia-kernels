@@ -71,7 +71,7 @@ int gelu_fast_fp16_spatz_task(void)
         asm volatile(SPATZ_FPU_FENCE "vfmul.vv v4, v0, v0"); /* x * x */
         asm volatile("vfmadd.vf v4, %0, v28" ::"f"(c3));      /* x * x * C3 + 1 */
         asm volatile("vfmul.vv v4, v4, v0");                  /* z */
-        asm volatile("vfmax.vf v8, v4, %0" ::"f"(z_min));
+        asm volatile(SPATZ_FPU_FENCE "vfmax.vf v8, v4, %0" ::"f"(z_min));
         asm volatile("vfmin.vf v8, v8, %0" ::"f"(z_max));
         asm volatile("vfmadd.vf v8, %0, v24" ::"f"(coef));    /* -K * z * COEF + BIAS */
         asm volatile(SPATZ_FPU_FENCE "vfcvt.rtz.xu.f.v v8, v8"); /* e = exp(-K * z) */

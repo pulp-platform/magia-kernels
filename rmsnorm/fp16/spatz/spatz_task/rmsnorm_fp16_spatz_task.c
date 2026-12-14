@@ -9,6 +9,13 @@
 /*
  * Sum of squares of one row: the squares are exact in fp32 (vfwmacc, fp16 x fp16) and accumulate
  * per lane in fp32, then one fp32 reduction.
+ *
+ * The loop is unrolled by two chunks, loading alternately into v0 and v4. With a
+ * single source register, the next chunk's vle16 overwrote v0-v3 while the previous vfwmacc was
+ * still reading them: the widening VFU consumes the upper half of its last source word one cycle
+ * after its last VRF read of that word, and that half was corrupted (seen on RTL, 4x4 mesh).
+ * Now a vle16 only targets the register group read by the vfwmacc two instructions back, which
+ * has finished by the time the vle16 of the other group and its fence have completed.
  */
 static inline float sum_squares(const _Float16 *src, size_t len)
 {
@@ -21,13 +28,26 @@ static inline float sum_squares(const _Float16 *src, size_t len)
     asm volatile("vfmv.v.f v8, %0" ::"f"(ZERO));
     asm volatile("vfmv.s.f v16, %0" ::"f"(ZERO));
 
-    for (avl = len; avl > 0; avl -= vl) {
-        /* tail undisturbed: the lanes past a short last chunk keep their partial sums */
+    avl = len;
+    while (avl > 0) {
+        /* even chunk -> v0. tail undisturbed: the lanes past a short last chunk keep their sums */
         asm volatile("vsetvli %0, %1, e16, m4, tu, ma" : "=r"(vl) : "r"(avl));
         /* fence: load->fmul->reduce hazard on the last iteration (#1) */
         asm volatile("vle16.v v0, (%0)" SPATZ_VLD_FENCE ::"r"(src));
         asm volatile("vfwmacc.vv v8, v0, v0");
         src += vl;
+        avl -= vl;
+
+        /* leftover: odd number of chunks (or a short last one), nothing left for v4 */
+        if (avl == 0)
+            break;
+
+        /* odd chunk -> v4 */
+        asm volatile("vsetvli %0, %1, e16, m4, tu, ma" : "=r"(vl) : "r"(avl));
+        asm volatile("vle16.v v4, (%0)" SPATZ_VLD_FENCE ::"r"(src));
+        asm volatile("vfwmacc.vv v8, v4, v4");
+        src += vl;
+        avl -= vl;
     }
 
     asm volatile("vsetvli %0, %1, e32, m8, ta, ma" : "=r"(vl) : "r"(len));

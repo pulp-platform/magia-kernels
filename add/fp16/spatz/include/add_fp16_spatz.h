@@ -8,6 +8,10 @@
 #include <stdint.h>
 
 void MAGIA_add_fp16_spatz(const float16 *A, const float16 *B, float16 *C, uint32_t size);
+
+void MAGIA_add_bcast_fp16_spatz(const float16 *A, const float16 *B, float16 *Y,
+                                uint32_t rows, uint32_t row_len, uint32_t mode);
+
 /* Same operation on this tile only, with A, B, C already in this tile's L1. */
 void MAGIA_add_fp16_spatz_l1(const float16 *A, const float16 *B, float16 *C, uint32_t n);
 
