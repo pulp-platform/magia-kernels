@@ -57,12 +57,15 @@ int softmax_rows_fp16_spatz_task(void)
         return 1;
 
     for (size_t r = 0; r < rows; r++, X += cols) {
-        /* row max */
+        /*
+         * row max; both loads are fenced: the vfredmax reads v8 straight from a load (one chunk)
+         * or from a vfmax chained on one (several), see spatz_vld_fence.h, bug 2
+         */
         asm volatile("vsetvli %0, %1, e16, m8, ta, ma" : "=r"(vl0) : "r"(cols));
-        asm volatile("vle16.v v8, (%0)" ::"r"(X));
+        asm volatile("vle16.v v8, (%0)" SPATZ_VLD_FENCE ::"r"(X));
         for (p = X + vl0, avl = cols - vl0; avl > 0; avl -= vl, p += vl) {
             asm volatile("vsetvli %0, %1, e16, m8, tu, ma" : "=r"(vl) : "r"(avl));
-            asm volatile("vle16.v v0, (%0)" ::"r"(p));
+            asm volatile("vle16.v v0, (%0)" SPATZ_VLD_FENCE ::"r"(p));
             asm volatile(SPATZ_FPU_FENCE "vfmax.vv v8, v8, v0");
         }
         asm volatile("vsetvli zero, %0, e16, m8, ta, ma" ::"r"(vl0));
