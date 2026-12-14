@@ -5,25 +5,44 @@
 #include "tile.h"
 #include "reducesum_fp16_spatz_params.h"
 
-/* Sums 'reduce_dim' rows of 'inner_dim' elements each in FP16. */
+/*
+ * Sums 'reduce_dim' rows of 'inner_dim' elements each. Every lane keeps an FP32 accumulator,
+ * seeded with row 0 and adding the rows in ascending order, and rounds to FP16 once at the
+ * store: the same association as the scalar fallback below (and MAPS's scalar ReduceSum), so
+ * the result does not depend on which path a row takes.
+ * Register use: v0 (e32/m8) accumulator, v8 and v12 (e16/m4) loads, v16 (e16/m4) narrowed result.
+ */
 static inline void reduce_sum_core(const _Float16 *src, _Float16 *dst, const size_t reduce_dim, const size_t inner_dim)
 {
+    const _Float16 neg_zero = -0.0f;
     size_t avl = inner_dim;
     size_t vl;
 
     for (; avl > 0; avl -= vl) {
-        asm volatile ("vsetvli %0, %1, e16, m8, ta, ma" : "=r"(vl) : "r"(avl));
-        const _Float16 *p_src = src + (inner_dim - avl);
-        asm volatile ("vle16.v v8, (%0)" :: "r"(p_src));
+        const size_t col = inner_dim - avl;
 
-        for (size_t r = 1; r < reduce_dim; r++) {
-            const _Float16 *p_src = src + (r * inner_dim) + (inner_dim - avl);
-            asm volatile ("vle16.v v16, (%0)" :: "r"(p_src));
-            asm volatile ("vfadd.vv v8, v8, v16");
+        asm volatile ("vsetvli %0, %1, e16, m4, ta, ma" : "=r"(vl) : "r"(avl));
+        asm volatile ("vle16.v v8, (%0)" :: "r"(src + col));
+        /* Widen row 0 by adding -0.0, the exact identity (-0 + x == x for every x, -0 included,
+         * where +0 would turn a -0 seed into +0). Not vfwcvt.f.f.v: the MAGIA v4 GVSoC model does
+         * not decode it and traps with an illegal instruction. */
+        asm volatile ("vfwadd.vf v0, v8, %0" :: "f"(neg_zero));
+
+        /* Loads alternate between v12 and v8 so that a load never overwrites the register the
+         * previous vfwadd may still be reading (WAR hazard). Breaks on an odd leftover. */
+        for (size_t r = 1; r < reduce_dim; r += 2) {
+            asm volatile ("vle16.v v12, (%0)" :: "r"(src + (r * inner_dim) + col));
+            asm volatile ("vfwadd.wv v0, v0, v12");
+            if (r + 1 >= reduce_dim)
+                break;
+            asm volatile ("vle16.v v8, (%0)" :: "r"(src + ((r + 1) * inner_dim) + col));
+            asm volatile ("vfwadd.wv v0, v0, v8");
         }
 
-        _Float16 *p_dst = dst + (inner_dim - avl);
-        asm volatile ("vse16.v v8, (%0)" SPATZ_VST_FENCE :: "r"(p_dst) : "memory");
+        /* vfncvt (CONV, 2 cycles) reads the last vfwadd (ADDMUL, 3 cycles): fence. Its result goes
+         * to v16, which no load above touches. */
+        asm volatile (SPATZ_FPU_FENCE "vfncvt.f.f.w v16, v0");
+        asm volatile ("vse16.v v16, (%0)" SPATZ_VST_FENCE :: "r"(dst + col) : "memory");
     }
 }
 
