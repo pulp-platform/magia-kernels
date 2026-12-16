@@ -4,6 +4,7 @@
 
 #include "tile.h"
 #include "gemm_fp16_spatz_params.h"
+#include "utils/spatz_fp16_bits.h"
 
 static void gemm(const _Float16 *A,
                  const _Float16 *B,
@@ -11,6 +12,8 @@ static void gemm(const _Float16 *A,
                  _Float16 *Y,
                  _Float16 alpha,
                  _Float16 beta,
+                 int use_alpha,
+                 int use_beta,
                  const size_t dim_M,
                  const size_t dim_N,
                  const size_t dim_K)
@@ -44,7 +47,7 @@ static void gemm(const _Float16 *A,
             asm volatile("vfmv.v.f v0, %0" ::"f"(ZERO));
             asm volatile("vfmv.v.f v8, %0" ::"f"(ZERO));
 
-            if (alpha != 0.0f) {
+            if (use_alpha) {
                 /* 1) Unroll over two elements of each A-col at time (same B-row) */
                 for (int k = 0; k < (int)dim_K - 1; k += 2) {
                     B_row1       = B + (k * dim_N + n);
@@ -80,7 +83,7 @@ static void gemm(const _Float16 *A,
             }
 
             /* acc += beta * C */
-            if (beta != 0.0f) {
+            if (use_beta) {
                 asm volatile("vle16.v v16, (%0)" ::"r"(C_row1));
                 asm volatile("vle16.v v24, (%0)" ::"r"(C_row2));
                 asm volatile("vfmacc.vf v0, %0, v16" ::"f"(beta));
@@ -98,7 +101,7 @@ static void gemm(const _Float16 *A,
 
             asm volatile("vfmv.v.f v0, %0" ::"f"(ZERO));
 
-            if (alpha != 0.0f) {
+            if (use_alpha) {
                 for (int k = 0; k < (int)dim_K - 1; k += 2) {
                     B_row1       = B + (k * dim_N + n);
                     B_row2       = B + ((k + 1) * dim_N + n);
@@ -125,7 +128,7 @@ static void gemm(const _Float16 *A,
             }
 
             /* acc += beta * C */
-            if (beta != 0.0f) {
+            if (use_beta) {
                 asm volatile("vle16.v v16, (%0)" ::"r"(C_row1));
                 asm volatile("vfmacc.vf v0, %0, v16" ::"f"(beta));
             }
@@ -141,6 +144,8 @@ static void gemm_Atrans(const _Float16 *A,
                         _Float16 *Y,
                         _Float16 alpha,
                         _Float16 beta,
+                        int use_alpha,
+                        int use_beta,
                         const size_t dim_M,
                         const size_t dim_N,
                         const size_t dim_K)
@@ -172,7 +177,7 @@ static void gemm_Atrans(const _Float16 *A,
             asm volatile("vfmv.v.f v0, %0" ::"f"(ZERO));
             asm volatile("vfmv.v.f v8, %0" ::"f"(ZERO));
 
-            if (alpha != 0.0f) {
+            if (use_alpha) {
                 for (int k = 0; k < (int)dim_K - 1; k += 2) {
                     B_row1       = B + (k * dim_N + n);
                     B_row2       = B + ((k + 1) * dim_N + n);
@@ -204,7 +209,7 @@ static void gemm_Atrans(const _Float16 *A,
                 asm volatile("vfmul.vf v8, v8, %0" ::"f"(alpha));
             }
 
-            if (beta != 0.0f) {
+            if (use_beta) {
                 asm volatile("vle16.v v16, (%0)" ::"r"(C_row1));
                 asm volatile("vle16.v v24, (%0)" ::"r"(C_row2));
                 asm volatile("vfmacc.vf v0, %0, v16" ::"f"(beta));
@@ -222,7 +227,7 @@ static void gemm_Atrans(const _Float16 *A,
             asm volatile("vfmv.v.f v0, %0" ::"f"(ZERO));
             asm volatile("vfmv.v.f v8, %0" ::"f"(ZERO));
 
-            if (alpha != 0.0f) {
+            if (use_alpha) {
                 for (int k = 0; k < (int)dim_K - 1; k += 2) {
                     B_row1       = B + (k * dim_N + n);
                     B_row2       = B + ((k + 1) * dim_N + n);
@@ -247,7 +252,7 @@ static void gemm_Atrans(const _Float16 *A,
                 asm volatile("vfmul.vf v0, v0, %0" ::"f"(alpha));
             }
 
-            if (beta != 0.0f) {
+            if (use_beta) {
                 asm volatile("vle16.v v16, (%0)" ::"r"(C_row1));
                 asm volatile("vfmacc.vf v0, %0, v16" ::"f"(beta));
             }
@@ -262,6 +267,8 @@ static void gemm_Btrans(const _Float16 *A,
                         _Float16 *Y,
                         _Float16 alpha,
                         _Float16 beta,
+                        int use_alpha,
+                        int use_beta,
                         const size_t dim_M,
                         const size_t dim_N,
                         const size_t dim_K)
@@ -296,7 +303,7 @@ static void gemm_Btrans(const _Float16 *A,
             asm volatile("vfmv.v.f v0, %0" ::"f"(ZERO));
             asm volatile("vfmv.v.f v8, %0" ::"f"(ZERO));
 
-            if (alpha != 0.0f) {
+            if (use_alpha) {
                 for (int k = 0; k < (int)dim_K - 1; k += 2) {
                     B_col1       = B + (n * dim_K + k);
                     B_col2       = B + (n * dim_K + (k + 1));
@@ -328,7 +335,7 @@ static void gemm_Btrans(const _Float16 *A,
                 asm volatile("vfmul.vf v8, v8, %0" ::"f"(alpha));
             }
 
-            if (beta != 0.0f) {
+            if (use_beta) {
                 asm volatile("vle16.v v16, (%0)" ::"r"(C_row1));
                 asm volatile("vle16.v v24, (%0)" ::"r"(C_row2));
                 asm volatile("vfmacc.vf v0, %0, v16" ::"f"(beta));
@@ -345,7 +352,7 @@ static void gemm_Btrans(const _Float16 *A,
 
             asm volatile("vfmv.v.f v0, %0" ::"f"(ZERO));
 
-            if (alpha != 0.0f) {
+            if (use_alpha) {
                 for (int k = 0; k < (int)dim_K - 1; k += 2) {
                     B_col1       = B + (n * dim_K + k);
                     B_col2       = B + (n * dim_K + (k + 1));
@@ -372,7 +379,7 @@ static void gemm_Btrans(const _Float16 *A,
             }
 
             /* acc += beta * C */
-            if (beta != 0.0f) {
+            if (use_beta) {
                 asm volatile("vle16.v v16, (%0)" ::"r"(C_row1));
                 asm volatile("vfmacc.vf v0, %0, v16" ::"f"(beta));
             }
@@ -388,6 +395,8 @@ static void gemm_ABtrans(const _Float16 *A,
                          _Float16 *Y,
                          _Float16 alpha,
                          _Float16 beta,
+                         int use_alpha,
+                         int use_beta,
                          const size_t dim_M,
                          const size_t dim_N,
                          const size_t dim_K)
@@ -422,7 +431,7 @@ static void gemm_ABtrans(const _Float16 *A,
             asm volatile("vfmv.v.f v0, %0" ::"f"(ZERO));
             asm volatile("vfmv.v.f v8, %0" ::"f"(ZERO));
 
-            if (alpha != 0.0f) {
+            if (use_alpha) {
                 for (int k = 0; k < (int)dim_K - 1; k += 2) {
                     B_col1       = B + (n * dim_K + k);
                     B_col2       = B + (n * dim_K + (k + 1));
@@ -454,7 +463,7 @@ static void gemm_ABtrans(const _Float16 *A,
                 asm volatile("vfmul.vf v8, v8, %0" ::"f"(alpha));
             }
 
-            if (beta != 0.0f) {
+            if (use_beta) {
                 asm volatile("vle16.v v16, (%0)" ::"r"(C_row1));
                 asm volatile("vle16.v v24, (%0)" ::"r"(C_row2));
                 asm volatile("vfmacc.vf v0, %0, v16" ::"f"(beta));
@@ -471,7 +480,7 @@ static void gemm_ABtrans(const _Float16 *A,
 
             asm volatile("vfmv.v.f v0, %0" ::"f"(ZERO));
 
-            if (alpha != 0.0f) {
+            if (use_alpha) {
                 for (int k = 0; k < (int)dim_K - 1; k += 2) {
                     B_col1       = B + (n * dim_K + k);
                     B_col2       = B + (n * dim_K + (k + 1));
@@ -496,7 +505,7 @@ static void gemm_ABtrans(const _Float16 *A,
                 asm volatile("vfmul.vf v0, v0, %0" ::"f"(alpha));
             }
 
-            if (beta != 0.0f) {
+            if (use_beta) {
                 asm volatile("vle16.v v16, (%0)" ::"r"(C_row1));
                 asm volatile("vfmacc.vf v0, %0, v16" ::"f"(beta));
             }
@@ -512,6 +521,8 @@ int gemm_fp16_spatz_task(void)
     uintptr_t params_addr;
     _Float16 alpha;
     _Float16 beta;
+    int use_alpha;
+    int use_beta;
     _Float16 *A;
     _Float16 *B;
     _Float16 *C;
@@ -527,6 +538,9 @@ int gemm_fp16_spatz_task(void)
 
     alpha  = *(_Float16 *)params->alpha;
     beta   = *(_Float16 *)params->beta;
+    /* Zero tests on the bit pattern: no scalar FP16 compare (see spatz_fp16_bits.h) */
+    use_alpha = !spatz_f16_bits_is_zero(spatz_f16_bits((const _Float16 *)params->alpha));
+    use_beta  = !spatz_f16_bits_is_zero(spatz_f16_bits((const _Float16 *)params->beta));
     A      = (_Float16 *)params->shard_A;
     B      = (_Float16 *)params->shard_B;
     C      = (_Float16 *)params->shard_C;
@@ -548,13 +562,13 @@ int gemm_fp16_spatz_task(void)
         return 0;
 
     if (transA && transB)
-        gemm_ABtrans(A, B, C, Y, alpha, beta, M, N, K);
+        gemm_ABtrans(A, B, C, Y, alpha, beta, use_alpha, use_beta, M, N, K);
     else if (transA)
-        gemm_Atrans(A, B, C, Y, alpha, beta, M, N, K);
+        gemm_Atrans(A, B, C, Y, alpha, beta, use_alpha, use_beta, M, N, K);
     else if (transB)
-        gemm_Btrans(A, B, C, Y, alpha, beta, M, N, K);
+        gemm_Btrans(A, B, C, Y, alpha, beta, use_alpha, use_beta, M, N, K);
     else
-        gemm(A, B, C, Y, alpha, beta, M, N, K);
+        gemm(A, B, C, Y, alpha, beta, use_alpha, use_beta, M, N, K);
 
     return 0;
 }

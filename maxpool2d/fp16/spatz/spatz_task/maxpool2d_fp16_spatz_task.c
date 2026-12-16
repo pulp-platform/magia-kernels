@@ -4,6 +4,7 @@
 
 #include "tile.h"
 #include "maxpool2d_fp16_spatz_params.h"
+#include "utils/spatz_fp16_bits.h"
 
 static inline void compute_window_boundaries_2d(const int out_idx, const uint32_t stride, const uint32_t pad, const uint32_t shape, const uint32_t in_len, int *win_start, int *win_len)
 {
@@ -32,18 +33,29 @@ static inline void compute_window_boundaries_2d(const int out_idx, const uint32_
  * Needed because the Spatz VLSU corrupts vector accesses that are not 4-byte aligned.
  * A window starts at win_h_start * w_in + win_w_start, and with a padded odd-sized
  * kernel win_w_start is odd for most output columns - a 3x3 / stride 2 / pad 1 pool
- * (ResNet18's) puts every window from ow = 1 on a 2-byte address. */
-static inline _Float16 maxpool2d_window_scalar(const _Float16 *p_src_row, const uint32_t w_in,
+ * (ResNet18's) puts every window from ow = 1 on a 2-byte address.
+ *
+ * The comparison runs on integer keys of the bit patterns, not with flt.h: the scalar FP16
+ * compares gave wrong answers on MAGIA's RTL (see spatz_fp16_bits.h). The winner's bit
+ * pattern is returned as is. */
+static inline uint16_t maxpool2d_window_scalar(const _Float16 *p_src_row, const uint32_t w_in,
                                                const int win_h_len, const int win_w_len)
 {
-    _Float16 win_max = p_src_row[0];
+    uint16_t win_max = spatz_f16_bits(p_src_row);
+    int32_t win_key  = spatz_f16_key(win_max);
 
     for (int kh = 0; kh < win_h_len; kh++) {
         const _Float16 *row = p_src_row + (kh * w_in);
 
-        for (int kw = 0; kw < win_w_len; kw++)
-            if (row[kw] > win_max)
-                win_max = row[kw];
+        for (int kw = 0; kw < win_w_len; kw++) {
+            const uint16_t b = spatz_f16_bits(&row[kw]);
+            const int32_t k  = spatz_f16_key(b);
+
+            if (k > win_key) {
+                win_key = k;
+                win_max = b;
+            }
+        }
     }
 
     return win_max;
@@ -85,7 +97,7 @@ static inline void maxpool2d(const _Float16 *src, const uint32_t stride_h, const
                 /* Successive window rows step by w_in, so the whole window is aligned
                  * only if its base is and w_in is even. */
                 if ((((uintptr_t)p_src_row & 3u) != 0) || ((w_in & 1u) != 0)) {
-                    p_dst_channel[oh * w_out + ow] =
+                    ((spatz_f16_bits_t *)p_dst_channel)[oh * w_out + ow] =
                         maxpool2d_window_scalar(p_src_row, w_in, win_h_len, win_w_len);
                     continue;
                 }

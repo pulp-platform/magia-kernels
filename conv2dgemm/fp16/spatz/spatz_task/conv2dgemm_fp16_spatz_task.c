@@ -4,8 +4,9 @@
 
 #include "tile.h"
 #include "conv2dgemm_fp16_spatz_params.h"
+#include "utils/spatz_fp16_bits.h"
 
-static void gemm(const _Float16 *A, const _Float16 *B, const _Float16 *C, _Float16 *Y, _Float16 alpha, _Float16 beta, const size_t dim_M, const size_t dim_N, const size_t dim_K)
+static void gemm(const _Float16 *A, const _Float16 *B, const _Float16 *C, _Float16 *Y, _Float16 alpha, _Float16 beta, int use_alpha, int use_beta, const size_t dim_M, const size_t dim_N, const size_t dim_K)
 {
     register _Float16 ZERO asm ("fs0") = 0.0f;
     const _Float16 *A_col1_elem1;
@@ -36,7 +37,7 @@ static void gemm(const _Float16 *A, const _Float16 *B, const _Float16 *C, _Float
             asm volatile ("vfmv.v.f v0, %0" :: "f"(ZERO));
             asm volatile ("vfmv.v.f v8, %0" :: "f"(ZERO));
 
-            if (alpha != 0.0f) {
+            if (use_alpha) {
                 /* 1) Unroll over two elements of each A-col at time (same B-row) */
                 for (int k = 0; k < (int) dim_K - 1; k += 2) {
                     B_row1 = B + (k * dim_N + n);
@@ -72,7 +73,7 @@ static void gemm(const _Float16 *A, const _Float16 *B, const _Float16 *C, _Float
             }
 
             /* acc += beta * C */
-            if (beta != 0.0f) {
+            if (use_beta) {
                 asm volatile ("vle16.v v16, (%0)" :: "r"(C_row1));
                 asm volatile ("vle16.v v24, (%0)" :: "r"(C_row2));
                 asm volatile ("vfmacc.vf v0, %0, v16" :: "f"(beta));
@@ -90,7 +91,7 @@ static void gemm(const _Float16 *A, const _Float16 *B, const _Float16 *C, _Float
 
             asm volatile ("vfmv.v.f v0, %0" :: "f"(ZERO));
 
-            if (alpha != 0.0f) {
+            if (use_alpha) {
                 for (int k = 0; k < (int) dim_K - 1; k += 2) {
                     B_row1 = B + (k * dim_N + n);
                     B_row2 = B + ((k + 1) * dim_N + n);
@@ -118,7 +119,7 @@ static void gemm(const _Float16 *A, const _Float16 *B, const _Float16 *C, _Float
             }
 
             /* acc += beta * C */
-            if (beta != 0.0f) {
+            if (use_beta) {
                 asm volatile ("vle16.v v16, (%0)" :: "r"(C_row1));
                 asm volatile ("vfmacc.vf v0, %0, v16" :: "f"(beta));
             }
@@ -143,21 +144,21 @@ static inline _Float16 fma16(_Float16 a, _Float16 b, _Float16 c)
  * accumulate over ascending k with fused multiply-adds, scale by alpha, then fold in
  * beta * C. Used when the unit-stride vector accesses would not be 4-byte aligned. */
 static void gemm_scalar(const _Float16 *A, const _Float16 *B, const _Float16 *C, _Float16 *Y,
-                        _Float16 alpha, _Float16 beta, const size_t dim_M, const size_t dim_N,
+                        _Float16 alpha, _Float16 beta, int use_alpha, int use_beta, const size_t dim_M, const size_t dim_N,
                         const size_t dim_K)
 {
     for (size_t m = 0; m < dim_M; m++) {
         for (size_t n = 0; n < dim_N; n++) {
             _Float16 acc = 0.0f;
 
-            if (alpha != 0.0f) {
+            if (use_alpha) {
                 for (size_t k = 0; k < dim_K; k++)
                     acc = fma16(A[(m * dim_K) + k], B[(k * dim_N) + n], acc);
 
                 acc = (_Float16)(acc * alpha);
             }
 
-            if (beta != 0.0f)
+            if (use_beta)
                 acc = fma16(beta, C[(m * dim_N) + n], acc);
 
             Y[(m * dim_N) + n] = acc;
@@ -188,6 +189,8 @@ int conv2dgemm_fp16_spatz_task(void)
     uintptr_t params_addr;
     _Float16 alpha;
     _Float16 beta;
+    int use_alpha;
+    int use_beta;
     _Float16 *A;
     _Float16 *B;
     _Float16 *C;
@@ -202,6 +205,9 @@ int conv2dgemm_fp16_spatz_task(void)
 
     alpha = *(_Float16 *) params->alpha;
     beta = *(_Float16 *) params->beta;
+    /* Zero tests on the bit pattern: no scalar FP16 compare (see spatz_fp16_bits.h) */
+    use_alpha = !spatz_f16_bits_is_zero(spatz_f16_bits((const _Float16 *) params->alpha));
+    use_beta = !spatz_f16_bits_is_zero(spatz_f16_bits((const _Float16 *) params->beta));
     A = (_Float16 *) params->shard_A;
     B = (_Float16 *) params->shard_B;
     C = (_Float16 *) params->shard_C;
@@ -221,9 +227,9 @@ int conv2dgemm_fp16_spatz_task(void)
         _Float16 *Y_b       = Y + b * (M * N);
 
         if (gemm_vector_safe(B_b, C, Y_b, N))
-            gemm(A, B_b, C, Y_b, alpha, beta, M, N, K);
+            gemm(A, B_b, C, Y_b, alpha, beta, use_alpha, use_beta, M, N, K);
         else
-            gemm_scalar(A, B_b, C, Y_b, alpha, beta, M, N, K);
+            gemm_scalar(A, B_b, C, Y_b, alpha, beta, use_alpha, use_beta, M, N, K);
     }
 
     return 0;
